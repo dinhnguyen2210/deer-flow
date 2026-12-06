@@ -23,6 +23,7 @@ import re
 import socket
 import time
 import uuid
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 import anthropic
@@ -258,6 +259,10 @@ class ClaudeChatModel(ChatAnthropic):
     retry_max_attempts: int = MAX_RETRIES
     _is_oauth: bool = PrivateAttr(default=False)
     _oauth_access_token: str = PrivateAttr(default="")
+    # Set when the token came from the Claude Code credential loader, which can
+    # supply a rotated token later; explicit tokens are never reloaded.
+    _oauth_from_claude_code: bool = PrivateAttr(default=False)
+    _oauth_expires_at: int = PrivateAttr(default=0)
 
     model_config = {"arbitrary_types_allowed": True}
 
@@ -296,6 +301,8 @@ class ClaudeChatModel(ChatAnthropic):
             cred = load_claude_code_credential()
             if cred:
                 current_key = cred.access_token
+                self._oauth_from_claude_code = True
+                self._oauth_expires_at = cred.expires_at
                 logger.info(f"Using Claude Code CLI credential (source: {cred.source})")
             else:
                 logger.warning("No Anthropic API key or explicit Claude Code OAuth credential found.")
@@ -335,6 +342,27 @@ class ClaudeChatModel(ChatAnthropic):
         if hasattr(client, "api_key") and hasattr(client, "auth_token"):
             client.api_key = None
             client.auth_token = self._oauth_access_token
+
+    def _oauth_token_near_expiry(self) -> bool:
+        return self._oauth_expires_at > 0 and time.time() * 1000 > self._oauth_expires_at - 120_000
+
+    def _reload_oauth_token(self) -> bool:
+        """Re-read the Claude Code credential; return True when a different token was loaded.
+
+        Rotation (by Claude Code or the loader's auto-refresh) revokes the previous
+        token, so a long-lived model must not keep the one captured at construction.
+        """
+        if not self._oauth_from_claude_code:
+            return False
+        from deerflow.models import credential_loader
+
+        cred = credential_loader.load_claude_code_credential()
+        if not cred or not cred.access_token or cred.access_token == self._oauth_access_token:
+            return False
+        self._oauth_access_token = cred.access_token
+        self._oauth_expires_at = cred.expires_at
+        logger.info("Reloaded rotated Claude Code OAuth token")
+        return True
 
     def _get_request_payload(
         self,
@@ -636,9 +664,22 @@ class ClaudeChatModel(ChatAnthropic):
 
     def _generate(self, messages: list[BaseMessage], stop: list[str] | None = None, **kwargs: Any) -> Any:
         """Override with OAuth patching and retry logic."""
-        if self._is_oauth:
-            self._patch_client_oauth(self._client)
+        if not self._is_oauth:
+            return self._generate_with_retries(messages, stop=stop, **kwargs)
 
+        if self._oauth_token_near_expiry():
+            self._reload_oauth_token()
+        self._patch_client_oauth(self._client)
+        try:
+            return self._generate_with_retries(messages, stop=stop, **kwargs)
+        except anthropic.AuthenticationError:
+            if not self._reload_oauth_token():
+                raise
+            logger.warning("Claude OAuth token was rejected; retrying once with the rotated credential")
+            self._patch_client_oauth(self._client)
+            return self._generate_with_retries(messages, stop=stop, **kwargs)
+
+    def _generate_with_retries(self, messages: list[BaseMessage], stop: list[str] | None = None, **kwargs: Any) -> Any:
         last_error = None
         for attempt in range(1, self.retry_max_attempts + 1):
             try:
@@ -663,8 +704,24 @@ class ClaudeChatModel(ChatAnthropic):
         """Async override with OAuth patching and retry logic."""
         import asyncio
 
-        if self._is_oauth:
+        if not self._is_oauth:
+            return await self._agenerate_with_retries(messages, stop=stop, **kwargs)
+
+        # The credential loader reads (and may refresh over HTTP) synchronously.
+        if self._oauth_token_near_expiry():
+            await asyncio.to_thread(self._reload_oauth_token)
+        self._patch_client_oauth(self._async_client)
+        try:
+            return await self._agenerate_with_retries(messages, stop=stop, **kwargs)
+        except anthropic.AuthenticationError:
+            if not await asyncio.to_thread(self._reload_oauth_token):
+                raise
+            logger.warning("Claude OAuth token was rejected; retrying once with the rotated credential")
             self._patch_client_oauth(self._async_client)
+            return await self._agenerate_with_retries(messages, stop=stop, **kwargs)
+
+    async def _agenerate_with_retries(self, messages: list[BaseMessage], stop: list[str] | None = None, **kwargs: Any) -> Any:
+        import asyncio
 
         last_error = None
         for attempt in range(1, self.retry_max_attempts + 1):
@@ -685,6 +742,48 @@ class ClaudeChatModel(ChatAnthropic):
                 logger.warning(f"Server error, retrying attempt {attempt}/{self.retry_max_attempts} after {wait_ms}ms")
                 await asyncio.sleep(wait_ms / 1000)
         raise last_error
+
+    def _stream(self, messages: list[BaseMessage], stop: list[str] | None = None, run_manager: Any = None, **kwargs: Any) -> Iterator[Any]:
+        """Streaming override that picks up rotated OAuth tokens (agents stream, bypassing ``_generate``)."""
+        if self._is_oauth:
+            if self._oauth_token_near_expiry():
+                self._reload_oauth_token()
+            self._patch_client_oauth(self._client)
+        yielded = False
+        try:
+            for chunk in super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs):
+                yielded = True
+                yield chunk
+            return
+        except anthropic.AuthenticationError:
+            # Retry only before output is emitted so callers never see duplicated chunks.
+            if not self._is_oauth or yielded or not self._reload_oauth_token():
+                raise
+        logger.warning("Claude OAuth token was rejected; retrying once with the rotated credential")
+        self._patch_client_oauth(self._client)
+        yield from super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    async def _astream(self, messages: list[BaseMessage], stop: list[str] | None = None, run_manager: Any = None, **kwargs: Any) -> AsyncIterator[Any]:
+        """Async streaming override that picks up rotated OAuth tokens."""
+        import asyncio
+
+        if self._is_oauth:
+            if self._oauth_token_near_expiry():
+                await asyncio.to_thread(self._reload_oauth_token)
+            self._patch_client_oauth(self._async_client)
+        yielded = False
+        try:
+            async for chunk in super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs):
+                yielded = True
+                yield chunk
+            return
+        except anthropic.AuthenticationError:
+            if not self._is_oauth or yielded or not await asyncio.to_thread(self._reload_oauth_token):
+                raise
+        logger.warning("Claude OAuth token was rejected; retrying once with the rotated credential")
+        self._patch_client_oauth(self._async_client)
+        async for chunk in super()._astream(messages, stop=stop, run_manager=run_manager, **kwargs):
+            yield chunk
 
     @staticmethod
     def _calc_backoff_ms(attempt: int, error: Exception) -> int:
